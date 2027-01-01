@@ -1997,6 +1997,149 @@ def process_openbank_pdf(pdf_path: Path, output_dir: Path) -> ProcessResult:
 
 
 # ============================================================
+# Swissquote EUR transaction statements
+# ============================================================
+
+SWQ_SOURCE_SYSTEM = "Swissquote"
+SWQ_IBAN_RE = re.compile(r"\bIBAN:\s*((?:CH\d{2}\s*)[A-Z0-9\s]{15,24})\s*\(CHF\)", re.IGNORECASE)
+SWQ_TRANSACTION_RE = re.compile(
+    r"^(?P<date>\d{2}\.\d{2}\.\d{4})\s+(?P<reference>\d+)\s+(?P<rest>.+)$"
+)
+SWQ_EUR_MONEY_RE = re.compile(r"[+-]?\d[\d.,]*\s*EUR\b", re.IGNORECASE)
+SWQ_DATE_RE = re.compile(r"\b\d{2}\.\d{2}\.\d{4}\b")
+SWQ_COUNTER_IBAN_RE = re.compile(r"\bIBAN:\s*([A-Z]{2}\d{2}[A-Z0-9 ]{11,30})\b", re.IGNORECASE)
+
+
+def swq_parse_transactions(pdf_path: Path) -> tuple[str, str, list[dict[str, object]], list[str]]:
+    text, lines = openbank_extract_text_and_lines(pdf_path)
+    iban_match = SWQ_IBAN_RE.search(text)
+    if not iban_match:
+        raise StatementParseError("Swissquote-IBAN kon niet worden gevonden in de PDF.")
+    account_key = f"SWQ-{re.sub(r'\s+', '', iban_match.group(1)).upper()}"
+
+    period_match = re.search(
+        r"(?P<start>\d{2}\.\d{2}\.\d{4})\s+to\s+(?P<end>\d{2}\.\d{2}\.\d{4})",
+        text,
+        re.IGNORECASE,
+    )
+    if not period_match:
+        raise StatementParseError("Swissquote-afschriftperiode kon niet worden gelezen.")
+    statement_end_date = datetime.strptime(period_match.group("end"), "%d.%m.%Y").strftime("%Y%m%d")
+
+    chf_closing_match = re.search(r"Closing balance\s+([\d.,]+)\s+CHF\b", text, re.IGNORECASE)
+    chf_closing = nn_parse_money(chf_closing_match.group(1)) if chf_closing_match else None
+    eur_summary_match = re.search(
+        r"Opening balance\s+Credit\s+Debit\s+Closing balance\s*"
+        r"([\d.,]+)\s+EUR\s+([\d.,]+)\s+EUR\s+([\d.,]+)\s+EUR\s+([\d.,]+)\s+EUR",
+        text,
+        re.IGNORECASE,
+    )
+    eur_opening = nn_parse_money(eur_summary_match.group(1)) if eur_summary_match else None
+    eur_closing = nn_parse_money(eur_summary_match.group(4)) if eur_summary_match else None
+
+    rows: list[dict[str, object]] = []
+    detail_lines: list[str] = []
+
+    def attach_details(row: dict[str, object], details: list[str]) -> None:
+        counter_iban = ""
+        kept_details: list[str] = []
+        for detail in details:
+            iban_match = SWQ_COUNTER_IBAN_RE.search(detail)
+            if iban_match:
+                counter_iban = re.sub(r"\s+", "", iban_match.group(1)).upper()
+            else:
+                kept_details.append(detail)
+        if counter_iban:
+            row["CounterAccount"] = counter_iban
+        if kept_details:
+            row["Description"] = gr_clean_text(f"{row['Description']} | {' | '.join(kept_details)}")
+
+    for line in lines:
+        if rows and line.lower().startswith(("distribution fees", "this printed document", "e&oe", "swissquote bank ltd")):
+            break
+        match = SWQ_TRANSACTION_RE.match(line)
+        if not match:
+            if rows and line:
+                detail_lines.append(line)
+            continue
+        if detail_lines and rows:
+            attach_details(rows[-1], detail_lines)
+        detail_lines = []
+        content = match.group("rest")
+        money_matches = list(SWQ_EUR_MONEY_RE.finditer(content))
+        if len(money_matches) < 2:
+            continue
+        amount = nn_parse_money(money_matches[-2].group(0))
+        balance = nn_parse_money(money_matches[-1].group(0))
+        description = gr_clean_text(content[:money_matches[-2].start()])
+        value_date_match = SWQ_DATE_RE.search(content, money_matches[-2].end())
+        context_parts = ["Swissquote EUR-transactie (rekeningreferentie CHF"]
+        if eur_opening is not None:
+            context_parts.append(f"opening balance EUR {gr_money_to_csv(eur_opening)}")
+        if eur_closing is not None:
+            context_parts.append(f"closing balance EUR {gr_money_to_csv(eur_closing)}")
+        if chf_closing is not None:
+            context_parts.append(f"closing balance CHF {gr_money_to_csv(chf_closing)}")
+        context = "; ".join(context_parts) + ")"
+        description_parts = [context, f"reference {match.group('reference')}"]
+        if value_date_match:
+            value_date = datetime.strptime(value_date_match.group(0), "%d.%m.%Y").strftime("%d %b %Y")
+            description_parts.append(f"value date {value_date}")
+        if description:
+            description_parts.append(description)
+        rows.append(
+            {
+                "Date": datetime.strptime(match.group("date"), "%d.%m.%Y").strftime("%d %b %Y"),
+                "AccountIban": account_key,
+                "Type": "Transfer",
+                "Description": " | ".join(description_parts),
+                "Amount": abs(amount),
+                "MoneyIn": amount if amount > 0 else Decimal("0"),
+                "MoneyOut": abs(amount) if amount < 0 else Decimal("0"),
+                "Balance": balance,
+                "CounterAccount": "",
+                "Direction": gr_direction_from_amount(amount),
+                "MainCategory": "",
+                "SubCategory": "",
+                "_signed_amount": amount,
+            }
+        )
+    if detail_lines and rows:
+        attach_details(rows[-1], detail_lines)
+
+    if not rows:
+        raise StatementParseError("Geen Swissquote-EUR-transacties gevonden in de PDF.")
+
+    warnings: list[str] = []
+    net_amount = sum(
+        (row["_signed_amount"] for row in rows if isinstance(row.get("_signed_amount"), Decimal)),
+        Decimal("0"),
+    )
+    if eur_closing is not None and not gr_money_equal(net_amount, eur_closing):
+        warnings.append(
+            f"EUR-saldocontrole wijkt af: transacties {gr_money_to_csv(net_amount)}, "
+            f"closing balance {gr_money_to_csv(eur_closing)}."
+        )
+    return account_key, statement_end_date, rows, warnings
+
+
+def process_swissquote_pdf(pdf_path: Path, output_dir: Path) -> ProcessResult:
+    account_key, statement_end_date, rows, warnings = swq_parse_transactions(pdf_path)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    account_suffix = account_key.removeprefix("SWQ-")
+    output_file = output_dir / f"{statement_end_date}-SWQ-{account_suffix}-cli-import.csv"
+    gr_write_csv(rows, GR_CLI_COLUMNS, output_file, GR_IMPORT_MONEY_COLUMNS, set())
+    return ProcessResult(
+        source=SWQ_SOURCE_SYSTEM,
+        account=account_key,
+        statement_end_date=statement_end_date,
+        files=[output_file],
+        counts={"cli_import_rows": len(rows), "validation_warnings": len(warnings)},
+        warnings=warnings,
+    )
+
+
+# ============================================================
 # Detectie, CLI en UI
 # ============================================================
 
@@ -2006,7 +2149,8 @@ SOURCE_GR = "GoldRepublic"
 SOURCE_NN = "Nationale-Nederlanden"
 SOURCE_ING_CC = "ING Creditcard"
 SOURCE_OPENBANK = "OpenBank Betaalrekening"
-SOURCE_CHOICES = [SOURCE_AUTO, SOURCE_TR, SOURCE_GR, SOURCE_NN, SOURCE_ING_CC, SOURCE_OPENBANK]
+SOURCE_SWQ = "Swissquote"
+SOURCE_CHOICES = [SOURCE_AUTO, SOURCE_TR, SOURCE_GR, SOURCE_NN, SOURCE_ING_CC, SOURCE_OPENBANK, SOURCE_SWQ]
 
 
 def read_pdf_text_for_detection(pdf_path: Path) -> str:
@@ -2031,6 +2175,8 @@ def read_pdf_text_for_detection(pdf_path: Path) -> str:
 
 def detect_source(pdf_path: Path) -> str:
     text = read_pdf_text_for_detection(pdf_path).upper()
+    if "SWISSQUOTE BANK LTD" in text and "TRANSACTION STATEMENT" in text:
+        return SOURCE_SWQ
     if "OPEN BETAALREKENING" in text or "OPEN BANK S.A." in text:
         return SOURCE_OPENBANK
     if "AFSCHRIFT CREDITCARD" in text and ("ING.NL" in text or "ING BANK" in text):
@@ -2042,7 +2188,7 @@ def detect_source(pdf_path: Path) -> str:
     if "NATIONALE-NEDERLANDEN" in text or "NATIONALE NEDERLANDEN" in text or "NN BANK" in text or "NN.NL" in text:
         return SOURCE_NN
     raise StatementParseError(
-        "Bron kon niet worden herkend als Trade Republic, GoldRepublic, Nationale-Nederlanden, ING Creditcard of OpenBank."
+        "Bron kon niet worden herkend als Trade Republic, GoldRepublic, Nationale-Nederlanden, ING Creditcard, OpenBank of Swissquote."
     )
 
 
@@ -2079,6 +2225,9 @@ def process_pdf(
 
     if source == SOURCE_OPENBANK:
         return process_openbank_pdf(pdf_path, output_dir)
+
+    if source == SOURCE_SWQ:
+        return process_swissquote_pdf(pdf_path, output_dir)
 
     raise StatementParseError(f"Onbekende bron: {source}")
 
@@ -2187,7 +2336,7 @@ def run_gui() -> None:
 
 def run_cli() -> None:
     parser = argparse.ArgumentParser(
-        description="Maak import-CSV's uit Trade Republic-, GoldRepublic-, Nationale-Nederlanden-, ING Creditcard- of OpenBank-PDF's. Zonder PDF-argument start de UI."
+        description="Maak import-CSV's uit Trade Republic-, GoldRepublic-, Nationale-Nederlanden-, ING Creditcard-, OpenBank- of Swissquote-PDF's. Zonder PDF-argument start de UI."
     )
     parser.add_argument("pdf", nargs="?", help="Pad naar PDF-bestand. Laat leeg om de UI te starten.")
     parser.add_argument("--outdir", default="output", help="Doelmap voor CSV-bestanden. Standaard: output")
